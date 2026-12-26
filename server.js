@@ -20,6 +20,8 @@ const MAX_SCORE = 50_000_000;
 const ADMIN_LOGIN = String(process.env.ADMIN_LOGIN || 'Lukmen').trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 let control = {};
+const modUid = new Map(), modGift = new Map(); // младшие админы: кто сейчас в игре и когда дарил
+const isMod = (key) => !!(db.users[key] && db.users[key].mod);
 const isAdmin = (key) => !!ADMIN_PASSWORD && key === ADMIN_LOGIN && !!db.users[key] && checkPassword(ADMIN_PASSWORD, db.users[key]);
 const sameText = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(a).digest(), crypto.createHash('sha256').update(b).digest());
 
@@ -164,7 +166,7 @@ function handleRoom(req, res, pathname) {
     if (old) { try { old.res.end(); } catch {} }
     const client = { res, state: null };
     room.set(peer, client);
-    if (control.adm) sse(res, 'admin', control);
+    sse(res, 'admin', { ...control, ab: control.ab && control.ab.until > Date.now() ? { id: control.ab.id, left: control.ab.until - Date.now() } : { id: '', left: 0 } });
     sse(res, 'snapshot', [...room].filter(([id, c]) => id !== peer && c.state).map(([id, c]) => ({ peer: id, state: c.state })));
     const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
     req.on('close', () => {
@@ -215,7 +217,7 @@ async function handleApi(req, res, pathname) {
     const { salt, hash } = hashPassword(password);
     db.users[key] = { name: login, salt, hash, created: Date.now(), data: null, updatedAt: 0, best: null };
     persist();
-    return send(res, 200, { token: createSession(key), name: login, data: null, updatedAt: 0, admin: isAdmin(key) });
+    return send(res, 200, { token: createSession(key), name: login, data: null, updatedAt: 0, admin: isAdmin(key), mod: isMod(key) });
   }
 
   if (pathname === '/api/login' && req.method === 'POST') {
@@ -231,7 +233,7 @@ async function handleApi(req, res, pathname) {
     }
     if (!u) return send(res, 404, { error: 'Аккаунт не найден. Нажмите «Создать аккаунт».' });
     if (!checkPassword(String(b.password || ''), u)) return send(res, 401, { error: 'Неверный пароль!' });
-    return send(res, 200, { token: createSession(key), name: u.name, data: u.data, updatedAt: u.updatedAt, admin: isAdmin(key) });
+    return send(res, 200, { token: createSession(key), name: u.name, data: u.data, updatedAt: u.updatedAt, admin: isAdmin(key), mod: isMod(key) });
   }
 
   if (pathname === '/api/logout' && req.method === 'POST') {
@@ -244,7 +246,7 @@ async function handleApi(req, res, pathname) {
     const key = authUser(req);
     if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' });
     const u = db.users[key];
-    if (req.method === 'GET') return send(res, 200, { data: u.data, updatedAt: u.updatedAt, name: u.name, admin: isAdmin(key) });
+    if (req.method === 'GET') return send(res, 200, { data: u.data, updatedAt: u.updatedAt, name: u.name, admin: isAdmin(key), mod: isMod(key) });
     if (req.method === 'PUT') {
       const b = await readJson(req);
       if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data)) return send(res, 400, { error: 'Нет данных.' });
@@ -257,17 +259,32 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/admin' && req.method === 'POST') {
     const key = authUser(req);
-    if (!key || !isAdmin(key)) return send(res, 403, { error: 'Нет прав.' });
-    const b = await readJson(req);
-    if (typeof b.delscore === 'string') { const u = db.users[userKey(b.delscore)]; if (u) { u.best = null; persist(); } return send(res, 200, { ok: true }); }
+    const boss = !!key && isAdmin(key), mod = !!key && !boss && isMod(key);
+    if (!boss && !mod) return send(res, 403, { error: 'Нет прав.' });
+    const b = await readJson(req), str = (v, n) => String(v == null ? '' : v).slice(0, n);
+    if (mod && (b.mod !== undefined || b.mods || b.delscore !== undefined || b.ab || b.ev !== undefined || (b.cmd && ['relic', 'win', 'role'].includes(b.cmd.type)))) return send(res, 403, { error: 'Это может только главный админ.' });
+    if (boss && typeof b.delscore === 'string') { const u = db.users[userKey(b.delscore)]; if (u) { u.best = null; persist(); } return send(res, 200, { ok: true }); }
     if (b.stats) { let online = 0; for (const r of rooms.values()) online += r.size; return send(res, 200, { users: Object.keys(db.users).length, rooms: rooms.size, online }); }
-    const out = {};
-    if (typeof b.ev === 'number') out.ev = b.ev;
-    if (b.cmd && typeof b.cmd === 'object') out.cmd = { type: String(b.cmd.type).slice(0, 12), to: String(b.cmd.to).slice(0, 12), n: Math.max(0, Math.min(5000, Number(b.cmd.n) || 0)), id: String(b.cmd.id).slice(0, 12), t: Date.now() };
-    if (typeof b.adm === 'string') out.adm = b.adm.slice(0, 12);
-    if (typeof b.msg === 'string' && b.nid) Object.assign(out, { msg: b.msg.slice(0, 140), nid: String(b.nid).slice(0, 12), nt: Date.now() });
-    if (Array.isArray(b.kick)) out.kick = b.kick.slice(0, 8).map(x => String(x).slice(0, 12));
-    control = { adm: out.adm || control.adm, ev: out.ev === undefined ? control.ev : out.ev };
+    if (boss && b.mods) return send(res, 200, { mods: Object.values(db.users).filter(u => u.mod).map(u => u.name) });
+    if (boss && typeof b.mod === 'string') { // выдать или забрать права младшего админа
+      const k = userKey(b.mod), u = db.users[k]; if (!u) return send(res, 404, { error: 'Такого аккаунта нет. Пусть игрок сначала его создаст.' });
+      if (k === key) return send(res, 400, { error: 'Вы и так главный админ.' });
+      if (b.on) u.mod = true; else { delete u.mod; const id = modUid.get(k); if (id) { control.stars = (control.stars || []).filter(x => x !== id); modUid.delete(k); for (const room of rooms.values()) broadcast(room, null, 'admin', { stars: control.stars }); } }
+      persist(); return send(res, 200, { ok: true, name: u.name });
+    }
+    const out = {}, uid = str(b.adm, 12), TYPES = boss ? ['gift', 'heal', 'jump', 'party', 'relic', 'win', 'role'] : ['gift', 'heal', 'jump', 'party'];
+    if (b.cmd && typeof b.cmd === 'object' && TYPES.includes(b.cmd.type)) {
+      const c = out.cmd = { type: b.cmd.type, to: str(b.cmd.to, 12), n: Math.max(0, Math.min(boss ? 5000 : 50, Number(b.cmd.n) || 0)), id: str(b.cmd.id, 12), t: Date.now() };
+      if (boss) { if (b.cmd.r) c.r = str(b.cmd.r, 8); if (b.cmd.no) c.no = int(b.cmd.no, 1, 999); if (b.cmd.nm) c.nm = str(b.cmd.nm, 16); } else c.m = 1;
+      if (mod && c.type === 'gift') { const last = modGift.get(key) || 0; if (Date.now() - last < 30000) return send(res, 429, { error: 'Дарить можно раз в 30 секунд.' }); modGift.set(key, Date.now()); }
+    }
+    if (typeof b.msg === 'string' && b.nid) Object.assign(out, { msg: (mod ? '⭐ ' : '') + b.msg.slice(0, 140), nid: str(b.nid, 12), nt: Date.now() });
+    if (Array.isArray(b.kick)) out.kick = b.kick.slice(0, 8).map(x => str(x, 12)).filter(x => boss || (x !== control.adm && !(control.stars || []).includes(x)));
+    if (boss) {
+      if (typeof b.ev === 'number') control.ev = out.ev = b.ev;
+      if (b.ab && typeof b.ab === 'object') { const left = Math.max(0, Math.min(900000, Number(b.ab.until) - Date.now() || 0)); control.ab = { id: str(b.ab.id, 12), until: Date.now() + left }; out.ab = { id: control.ab.id, left }; }
+      if (uid) control.adm = out.adm = uid;
+    } else if (uid) { modUid.set(key, uid); control.stars = [...new Set(modUid.values())]; out.stars = control.stars; }
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
     return send(res, 200, { ok: true });
   }
