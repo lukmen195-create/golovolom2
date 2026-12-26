@@ -158,7 +158,7 @@ function handleRoom(req, res, pathname) {
     if (old) { try { old.res.end(); } catch {} }
     const client = { res, state: null };
     room.set(peer, client);
-    if (control.adm) sse(res, 'admin', { adm: control.adm });
+    if (control.adm) sse(res, 'admin', control);
     sse(res, 'snapshot', [...room].filter(([id, c]) => id !== peer && c.state).map(([id, c]) => ({ peer: id, state: c.state })));
     const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 20000);
     req.on('close', () => {
@@ -215,6 +215,8 @@ async function handleApi(req, res, pathname) {
     if (rateLimited(ip)) return send(res, 429, { error: 'Слишком много попыток. Подождите минуту.' });
     const b = await readJson(req);
     const key = userKey(b.login || '');
+    // хостинг мог стереть базу: админ с верным паролем заводится сам
+    if (!db.users[key] && key === ADMIN_LOGIN && ADMIN_PASSWORD && sameText(String(b.password || ''), ADMIN_PASSWORD)) db.users[key] = { name: String(b.login).trim(), ...hashPassword(ADMIN_PASSWORD), created: Date.now(), data: null, updatedAt: 0, best: null };
     const u = db.users[key];
     // пароль админа из настроек сервера всегда главный, даже если логин заняли раньше
     if (u && key === ADMIN_LOGIN && ADMIN_PASSWORD && !checkPassword(ADMIN_PASSWORD, u) && sameText(String(b.password || ''), ADMIN_PASSWORD)) {
@@ -251,11 +253,14 @@ async function handleApi(req, res, pathname) {
     if (!key || !isAdmin(key)) return send(res, 403, { error: 'Нет прав.' });
     const b = await readJson(req);
     if (typeof b.delscore === 'string') { const u = db.users[userKey(b.delscore)]; if (u) { u.best = null; persist(); } return send(res, 200, { ok: true }); }
+    if (b.stats) { let online = 0; for (const r of rooms.values()) online += r.size; return send(res, 200, { users: Object.keys(db.users).length, rooms: rooms.size, online }); }
     const out = {};
+    if (typeof b.ev === 'number') out.ev = b.ev;
+    if (b.cmd && typeof b.cmd === 'object') out.cmd = { type: String(b.cmd.type).slice(0, 12), to: String(b.cmd.to).slice(0, 12), n: Math.max(0, Math.min(5000, Number(b.cmd.n) || 0)), id: String(b.cmd.id).slice(0, 12), t: Date.now() };
     if (typeof b.adm === 'string') out.adm = b.adm.slice(0, 12);
     if (typeof b.msg === 'string' && b.nid) Object.assign(out, { msg: b.msg.slice(0, 140), nid: String(b.nid).slice(0, 12), nt: Date.now() });
     if (Array.isArray(b.kick)) out.kick = b.kick.slice(0, 8).map(x => String(x).slice(0, 12));
-    control = { adm: out.adm || control.adm };
+    control = { adm: out.adm || control.adm, ev: out.ev === undefined ? control.ev : out.ev };
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
     return send(res, 200, { ok: true });
   }
