@@ -304,7 +304,16 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
   '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
   '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.woff2': 'font/woff2' };
 // Игра — один файл index.html: лежит либо в папке public/, либо рядом с server.js
-const INDEX_FILE = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? path.join(PUBLIC_DIR, 'index.html') : path.join(__dirname, 'index.html');
+// Подходит и index.html, и index_2.html, и «index (3).html»: берём файл с самым большим номером
+function findIndex() {
+  for (const dir of [PUBLIC_DIR, __dirname]) {
+    let names = []; try { names = fs.readdirSync(dir); } catch {}
+    const found = names.map((n) => ({ n, m: /^index(?:[ _-]*\(?(\d+)\)?)?\.html$/i.exec(n) })).filter((x) => x.m).sort((a, b) => Number(b.m[1] || 0) - Number(a.m[1] || 0));
+    if (found.length) return path.join(dir, found[0].n);
+  }
+  return path.join(__dirname, 'index.html');
+}
+const INDEX_FILE = findIndex();
 function serveStatic(req, res, pathname) {
   if (pathname === '/' || pathname === '/index.html') {
     return fs.readFile(INDEX_FILE, (err, buf) => {
