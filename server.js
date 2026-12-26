@@ -116,6 +116,12 @@ const int = (v, min, max) => Math.max(min, Math.min(max, Math.floor(Number(v) ||
 // ---------- Комнаты для игры вдвоём (Server-Sent Events, без зависимостей) ----------
 const rooms = new Map(); // code -> Map(peerId -> { res, state })
 const ROOM_MAX = 8;
+const roomMax = (code) => (/^world\d+$/.test(code) ? 14 : ROOM_MAX); // общий мир вместительнее личных комнат
+function pickWorld() { // самый людный мир, где ещё есть место
+  let best = '', n = 0; for (const [c, r] of rooms) if (/^world\d+$/.test(c) && r.size < 12 && r.size > n) { best = c; n = r.size; }
+  for (let i = 1; !best && i < 999; i++) if (!rooms.has('world' + i)) best = 'world' + i;
+  return best || 'world1';
+}
 const okCode = (c) => /^[a-z0-9]{3,8}$/.test(c);
 const okPeer = (p) => /^[a-zA-Z0-9]{6,24}$/.test(p || '');
 const fnum = (v, d = 0) => (typeof v === 'number' && isFinite(v) ? Math.max(-100000, Math.min(100000, v)) : d);
@@ -148,7 +154,7 @@ function handleRoom(req, res, pathname) {
     if (!okPeer(peer)) return send(res, 400, { error: 'Некорректный peer.' });
     let room = rooms.get(code);
     if (!room) { room = new Map(); rooms.set(code, room); }
-    if (!room.has(peer) && room.size >= ROOM_MAX) return send(res, 429, { error: 'Комната заполнена (максимум ' + ROOM_MAX + ').' });
+    if (!room.has(peer) && room.size >= roomMax(code)) return send(res, 429, { error: 'Комната заполнена.' });
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
       'Connection': 'keep-alive', 'X-Accel-Buffering': 'no', 'Access-Control-Allow-Origin': '*'
@@ -191,6 +197,7 @@ async function handleApi(req, res, pathname) {
   if (req.method === 'OPTIONS') return send(res, 204, {});
   const ip = req.socket.remoteAddress || '?';
 
+  if (pathname === '/api/world' && req.method === 'GET') return send(res, 200, { code: pickWorld() });
   if (pathname.startsWith('/api/room/')) return handleRoom(req, res, pathname);
 
   if (pathname === '/api/health') return send(res, 200, { ok: true, time: Date.now() });
