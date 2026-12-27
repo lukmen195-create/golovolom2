@@ -22,7 +22,7 @@ const ADMIN_LOGIN = String(process.env.ADMIN_LOGIN || 'Lukmen').trim().toLowerCa
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 let control = {};
 const modUid = new Map(), modGift = new Map(); // младшие админы: кто сейчас в игре и когда дарил
-const PERMS = ['fly', 'news', 'luck', 'spy'], EVENTS = ['rain', 'sale', 'chest', 'dmg', 'moon', 'speed', 'heads', 'god', 'disco'];
+const PERMS = ['fly', 'news', 'luck', 'spy'], EVENTS = ['rain', 'sale', 'chest', 'dmg', 'moon', 'speed', 'heads', 'god', 'disco', 'gem5', 'jump', 'ice', 'tiny', 'freeze', 'fire', 'night', 'rainbow'];
 const goodMod = (m) => (!m ? null : m === true ? { p: ['fly', 'news'], t: 0 } : Array.isArray(m.p) && (!m.t || m.t > Date.now()) ? m : null);
 const isMod = (key) => { const m = goodMod(db.users[key] && db.users[key].mod); return m ? modInfo(m) : false; };
 const modInfo = (m) => ({ p: m.p.filter(p => PERMS.includes(p)), left: m.t ? Math.max(1, m.t - Date.now()) : 0 });
@@ -437,7 +437,7 @@ async function handleApi(req, res, pathname) {
       if (b.ab) { if (control.ab && control.ab.until > Date.now()) return send(res, 429, { error: 'Абьюз уже идёт.' }); const last = modGift.get('l' + who) || 0; if (Date.now() - last < 600000) return send(res, 429, { error: 'Удачу можно включать раз в 10 минут.' }); modGift.set('l' + who, Date.now()); setAb('m' + Date.now().toString(36).slice(-8), 180000, 2, []); }
       modUid.set(who, uid); control.stars = [...new Set(modUid.values())]; out.stars = control.stars; }
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
-    return send(res, 200, { ok: true });
+    return send(res, 200, { ok: true, ab: out.ab });
   }
 
   if (pathname === '/api/score' && req.method === 'POST') {
