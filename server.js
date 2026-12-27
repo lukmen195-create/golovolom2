@@ -13,7 +13,7 @@ const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY = 256 * 1024;                    // максимум 256 КБ на запрос
 const TOKEN_TTL = 1000 * 60 * 60 * 24 * 90;     // токен живёт 90 дней
-const MAX_LEVEL = 100;
+const MAX_LEVEL = 1000;
 const MAX_SCORE = 50_000_000;
 
 // Админ: логин Lukmen. Пароль задаётся ТОЛЬКО в настройках хостинга (ADMIN_PASSWORD), в коде его нет.
@@ -22,7 +22,7 @@ const ADMIN_LOGIN = String(process.env.ADMIN_LOGIN || 'Lukmen').trim().toLowerCa
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 let control = {};
 const modUid = new Map(), modGift = new Map(); // младшие админы: кто сейчас в игре и когда дарил
-const PERMS = ['fly', 'news', 'luck', 'spy'], EVENTS = ['rain', 'sale', 'chest', 'dmg', 'moon', 'speed', 'heads', 'god', 'disco', 'gem5', 'jump', 'ice', 'tiny', 'freeze', 'fire', 'night', 'rainbow'];
+const PERMS = ['fly', 'news', 'luck', 'spy'], EVENTS = ['rain', 'sale', 'chest', 'dmg', 'moon', 'speed', 'heads', 'god', 'disco', 'gem5', 'jump', 'ice', 'tiny', 'freeze', 'fire', 'night', 'rainbow', 'cosmo'];
 const goodMod = (m) => (!m ? null : m === true ? { p: ['fly', 'news'], t: 0 } : Array.isArray(m.p) && (!m.t || m.t > Date.now()) ? m : null);
 const isMod = (key) => { const m = goodMod(db.users[key] && db.users[key].mod); return m ? modInfo(m) : false; };
 const modInfo = (m) => ({ p: m.p.filter(p => PERMS.includes(p)), left: m.t ? Math.max(1, m.t - Date.now()) : 0 });
@@ -66,6 +66,7 @@ async function monoTick() {
   } catch (e) { const m = e.message; if (m !== 'wait') { mono.err = ['token', 'jar'].includes(m) ? m : 'bank'; console.error('monobank:', mono.err); if (m === 'token') mono.next = now + 600000; } } finally { mono.busy = false; }
 }
 setInterval(monoTick, Math.min(5000, MONO_GAP)).unref();
+const cosNow = () => { const c = control.cos || {}; return { id: c.id || '', left: Math.max(0, (c.until || 0) - Date.now()) }; }; // «Космо», которое админ запустил сам
 const abNow = () => (control.ab && control.ab.until > Date.now() ? { id: control.ab.id, left: control.ab.until - Date.now(), luck: control.ab.luck, ev: control.ab.ev } : { id: '', left: 0 });
 function tellAll(data) { for (const room of rooms.values()) broadcast(room, null, 'admin', data); }
 function dropStar(who) { const id = modUid.get(who); if (id) { modUid.delete(who); control.stars = [...new Set(modUid.values())]; } tellAll({ role: 1, stars: control.stars || [] }); }
@@ -207,9 +208,9 @@ const int = (v, min, max) => Math.max(min, Math.min(max, Math.floor(Number(v) ||
 // ---------- Комнаты для игры вдвоём (Server-Sent Events, без зависимостей) ----------
 const rooms = new Map(); // code -> Map(peerId -> { res, state })
 const ROOM_MAX = 8;
-const roomMax = (code) => (/^world\d+$/.test(code) ? 14 : ROOM_MAX); // общий мир вместительнее личных комнат
+const roomMax = (code) => (/^world\d+$/.test(code) ? 26 : ROOM_MAX); // общий мир вместительнее личных комнат
 function pickWorld() { // самый людный мир, где ещё есть место
-  let best = '', n = 0; for (const [c, r] of rooms) if (/^world\d+$/.test(c) && r.size < 12 && r.size > n) { best = c; n = r.size; }
+  let best = '', n = 0; for (const [c, r] of rooms) if (/^world\d+$/.test(c) && r.size < 24 && r.size > n) { best = c; n = r.size; }
   for (let i = 1; !best && i < 999; i++) if (!rooms.has('world' + i)) best = 'world' + i;
   return best || 'world1';
 }
@@ -222,7 +223,7 @@ function cleanState(b) {
   return {
     g: b.g === 1 ? 1 : 0,
     n: String(b.n == null ? '' : b.n).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 16),
-    l: Math.max(0, Math.min(99, Math.floor(fnum(b.l)))),
+    l: Math.max(0, Math.min(MAX_LEVEL - 1, Math.floor(fnum(b.l)))),
     r: Math.max(0, Math.min(2, Math.floor(fnum(b.r)))),
     x: fnum(b.x), y: fnum(b.y, 1.8), z: fnum(b.z), w: fnum(b.w),
     d: String(b.d == null ? '' : b.d).replace(/[\u0000-\u001f]/g, '').slice(0, 1500),
@@ -255,7 +256,7 @@ function handleRoom(req, res, pathname) {
     if (old) { try { old.res.end(); } catch {} }
     const client = { res, state: null, at: Date.now() };
     room.set(peer, client);
-    sse(res, 'admin', { ...control, ab: abNow(), sup: supList() });
+    sse(res, 'admin', { ...control, ab: abNow(), cos: cosNow(), sup: supList() });
     sse(res, 'snapshot', [...room].filter(([id, c]) => id !== peer && c.state).map(([id, c]) => ({ peer: id, state: c.state })));
     const hb = setInterval(() => { try { if (Date.now() - client.at > 100000) res.end(); else sse(res, 'ping', 1); } catch {} }, 15000);
     req.on('close', () => {
@@ -382,7 +383,7 @@ async function handleApi(req, res, pathname) {
     if (!boss && !mod) return send(res, 403, { error: 'Нет прав.' });
     const can = (p) => boss || mod.p.includes(p), CMD = {}; // к игрокам у младших админов доступа нет
     if (!boss) {
-      if (b.sup !== undefined || b.supok !== undefined || b.supno !== undefined || b.ordok !== undefined || b.ordno !== undefined || b.ordbk !== undefined || b.shop !== undefined || b.give !== undefined || b.mod !== undefined || b.mods || b.grant || b.revoke || b.stats || b.delscore !== undefined || b.ev !== undefined || (b.cmd && !CMD[b.cmd.type])) return send(res, 403, { error: 'Это может только главный админ.' });
+      if (b.sup !== undefined || b.supok !== undefined || b.supno !== undefined || b.ordok !== undefined || b.ordno !== undefined || b.ordbk !== undefined || b.shop !== undefined || b.give !== undefined || b.mod !== undefined || b.mods || b.grant || b.revoke || b.stats || b.delscore !== undefined || b.ev !== undefined || b.cos !== undefined || (b.cmd && !CMD[b.cmd.type])) return send(res, 403, { error: 'Это может только главный админ.' });
       if ((b.cmd && !can(CMD[b.cmd.type])) || (b.msg && !can('news')) || (Array.isArray(b.kick) && b.kick.length && !can('kick')) || (b.ab && !can('luck'))) return send(res, 403, { error: 'Этого права у вас нет.' });
     }
     if (boss && typeof b.delscore === 'string') { const u = db.users[userKey(b.delscore)]; if (u) { u.best = null; persist(); } return send(res, 200, { ok: true }); }
@@ -432,12 +433,13 @@ async function handleApi(req, res, pathname) {
     if (boss) {
       if (typeof b.ev === 'number') control.ev = out.ev = b.ev;
       if (b.ab && typeof b.ab === 'object') setAb(b.ab.id, Number(b.ab.until) - Date.now(), b.ab.luck, b.ab.ev);
+      if (b.cos && typeof b.cos === 'object') { control.cos = { id: str(b.cos.id, 12), until: Date.now() + Math.max(0, Math.min(3600000, Number(b.cos.left) || 0)) }; out.cos = cosNow(); }
       if (uid) control.adm = out.adm = uid;
     } else if (uid) {
       if (b.ab) { if (control.ab && control.ab.until > Date.now()) return send(res, 429, { error: 'Абьюз уже идёт.' }); const last = modGift.get('l' + who) || 0; if (Date.now() - last < 600000) return send(res, 429, { error: 'Удачу можно включать раз в 10 минут.' }); modGift.set('l' + who, Date.now()); setAb('m' + Date.now().toString(36).slice(-8), 180000, 2, []); }
       modUid.set(who, uid); control.stars = [...new Set(modUid.values())]; out.stars = control.stars; }
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
-    return send(res, 200, { ok: true, ab: out.ab });
+    return send(res, 200, { ok: true, ab: out.ab, cos: out.cos });
   }
 
   if (pathname === '/api/score' && req.method === 'POST') {
