@@ -32,6 +32,7 @@ const guestMod = (gt) => (/^[a-f0-9]{48}$/.test(gt || '') ? goodMod(guests()[sha
 const sups = () => (db.sup = db.sup || {}), supOk = (key) => !!(sups()[key] && sups()[key].ok), supUid = new Map(), supList = () => [...new Set(supUid.values())];
 // Донат-магазин. Цены в гривнах (такие же в игре). Деньги идут в банку monobank мимо сервера, поэтому заказ подтверждает главный админ по коду
 const PACKS = { g1: 29, g2: 59, g3: 129, g4: 269, g5: 499, s1: 49, s2: 149, s3: 599, p1: 45, p2: 55, p3: 129, p4: 249, p5: 349, k1: 99, k2: 79, k3: 89, w1: 39, w2: 69, h1: 25 };
+const shopOpen = () => !!(db.cfg && db.cfg.shop); // магазин за гривны выключен, пока главный админ сам его не откроет
 const ords = () => (db.orders = db.orders || {}); // код: { k: аккаунт, n: имя, id: товар, u: гривны, t: время, st: -1 отклонён, 0 ждёт оплаты, 1 «я оплатил», 2 выдан, 3 получен, 4 забран назад, 5 забрать без заказа }
 const myOrds = (key) => Object.entries(ords()).filter(([, x]) => x.k === key).sort((a, b) => b[1].t - a[1].t).slice(0, 60).map(([o, x]) => ({ o, id: x.id, u: x.u, t: x.t, st: x.st, got: x.got }));
 const ordCode = () => { let c; do c = String(crypto.randomInt(10000, 100000)); while (ords()[c]); return c; };
@@ -83,7 +84,7 @@ let saveTimer = null;
 const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''), KV_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim().replace(/^["']|["']$/g, '');
 const KV_ON = /^https?:\/\//.test(KV_URL) && !!KV_TOKEN;
 let kvReady = !KV_ON, kvTimer = null, kvBusy = null, kvErr = '';
-const kvSent = { users: new Map(), sessions: new Map(), gmods: new Map(), sup: new Map(), orders: new Map(), pays: new Map() };
+const kvSent = { users: new Map(), sessions: new Map(), gmods: new Map(), sup: new Map(), orders: new Map(), pays: new Map(), cfg: new Map() };
 async function kv(...cmd) {
   const r = await fetch(KV_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + KV_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd), signal: AbortSignal.timeout(10000) });
   const j = await r.json().catch(() => ({})); if (!r.ok || j.error) throw new Error(j.error || 'HTTP ' + r.status); return j.result;
@@ -291,7 +292,7 @@ async function handleApi(req, res, pathname) {
   if (pathname === '/api/world' && req.method === 'GET') return send(res, 200, { code: pickWorld() });
   if (pathname.startsWith('/api/room/')) return handleRoom(req, res, pathname);
 
-  if (pathname === '/api/health') return send(res, 200, { ok: true, time: Date.now(), v: GAME.v, pwa: 1 });
+  if (pathname === '/api/health') return send(res, 200, { ok: true, time: Date.now(), v: GAME.v, pwa: 1, store: !KV_ON ? 'none' : kvErr ? 'err' : kvReady ? 'ok' : 'wait' });
 
   if (pathname === '/api/register' && req.method === 'POST') {
     if (rateLimited(ip)) return send(res, 429, { error: 'Слишком много попыток. Подождите минуту.' });
@@ -359,7 +360,7 @@ async function handleApi(req, res, pathname) {
       const b = await readJson(req), O = ords(), own = (c) => (typeof c === 'string' && O[c] && O[c].k === key ? O[c] : null), open = Object.entries(O).filter(([, x]) => x.k === key && (x.st === 0 || x.st === 1)), name = db.users[key].name;
       const have = Object.prototype.hasOwnProperty, good = (id) => typeof id === 'string' && have.call(PACKS, id), full = () => open.length >= 6 || Object.values(O).filter(x => x.st === 0 || x.st === 1).length >= 1000; let x;
       if (b.buy !== undefined) { // новый заказ; такой же неоплаченный используем снова
-        if (!good(b.buy)) return send(res, 400, { error: 'Такого товара нет.' }); ordClean(); const same = open.find(([, q]) => q.id === b.buy && q.st === 0);
+        if (!shopOpen()) return send(res, 403, { error: 'Магазин за гривны сейчас закрыт.' }); if (!good(b.buy)) return send(res, 400, { error: 'Такого товара нет.' }); ordClean(); const same = open.find(([, q]) => q.id === b.buy && q.st === 0);
         if (same) { code = same[0]; O[code].t = Date.now(); O[code].u = PACKS[b.buy]; } else { if (full()) return send(res, 429, { error: 'Сначала оплатите или отмените прошлые заказы.' }); code = ordCode(); O[code] = { k: key, n: name, id: b.buy, u: PACKS[b.buy], t: Date.now(), t0: Date.now(), st: 0 }; } persist();
       } else if (b.paid !== undefined) { if ((x = own(b.paid)) && x.st === 0) { x.st = 1; x.t = Date.now(); persist(); tellAll({ ord: 1 }); setTimeout(monoTick, 300); } }
       else if (b.drop !== undefined) { if ((x = own(b.drop)) && x.st === 0) { delete O[b.drop]; persist(); } }
@@ -367,7 +368,7 @@ async function handleApi(req, res, pathname) {
       else if (Array.isArray(b.got)) { for (const c of b.got.slice(0, 60)) if ((x = own(String(c))) && x.st === 2) x.st = 3; persist(); tellAll({ ord: 1 }); }
     } else if (req.method !== 'GET') return send(res, 405, { error: 'Метод не поддерживается.' });
     const list = Object.values(S).filter(x => x.ok).sort((x, y) => y.t - x.t).slice(0, 100).map(x => x.n);
-    return send(res, 200, { list, shop: 1, auto: mono.on && !['token', 'jar'].includes(mono.err) ? 1 : 0, code, orders: key ? myOrds(key) : [], me: key && S[key] && S[key].ok ? 'ok' : '' });
+    return send(res, 200, { list, shop: 1, open: shopOpen() ? 1 : 0, jar: MONO_JAR, auto: mono.on && !['token', 'jar'].includes(mono.err) ? 1 : 0, code, orders: key ? myOrds(key) : [], me: key && S[key] && S[key].ok ? 'ok' : '' });
   }
   if (pathname === '/api/claim' && req.method === 'POST') { // игрок с аккаунтом: права закрепляются за аккаунтом
     const key = authUser(req), b = await readJson(req), g = guestMod(b.gt); if (!key || !g) return send(res, 400, { error: 'Нет прав.' });
@@ -381,12 +382,13 @@ async function handleApi(req, res, pathname) {
     if (!boss && !mod) return send(res, 403, { error: 'Нет прав.' });
     const can = (p) => boss || mod.p.includes(p), CMD = {}; // к игрокам у младших админов доступа нет
     if (!boss) {
-      if (b.sup !== undefined || b.supok !== undefined || b.supno !== undefined || b.ordok !== undefined || b.ordno !== undefined || b.ordbk !== undefined || b.give !== undefined || b.mod !== undefined || b.mods || b.grant || b.revoke || b.stats || b.delscore !== undefined || b.ev !== undefined || (b.cmd && !CMD[b.cmd.type])) return send(res, 403, { error: 'Это может только главный админ.' });
+      if (b.sup !== undefined || b.supok !== undefined || b.supno !== undefined || b.ordok !== undefined || b.ordno !== undefined || b.ordbk !== undefined || b.shop !== undefined || b.give !== undefined || b.mod !== undefined || b.mods || b.grant || b.revoke || b.stats || b.delscore !== undefined || b.ev !== undefined || (b.cmd && !CMD[b.cmd.type])) return send(res, 403, { error: 'Это может только главный админ.' });
       if ((b.cmd && !can(CMD[b.cmd.type])) || (b.msg && !can('news')) || (Array.isArray(b.kick) && b.kick.length && !can('kick')) || (b.ab && !can('luck'))) return send(res, 403, { error: 'Этого права у вас нет.' });
     }
     if (boss && typeof b.delscore === 'string') { const u = db.users[userKey(b.delscore)]; if (u) { u.best = null; persist(); } return send(res, 200, { ok: true }); }
     if (b.stats) { let online = 0; for (const r of rooms.values()) online += r.size; return send(res, 200, { users: Object.keys(db.users).length, rooms: rooms.size, online, store: KV_ON ? (kvErr ? 'err' : 'ok') : 'none' }); }
-    if (b.sup) { const L = Object.entries(sups()).map(([k, x]) => ({ k, n: x.n, a: x.a || 0, t: x.t, ok: x.ok ? 1 : 0 })).sort((x, y) => y.t - x.t), O = Object.entries(ords()).filter(([, x]) => x.st > 0).map(([o, x]) => ({ o, id: x.id, n: x.n, u: x.u, t: x.t, st: x.st, h: x.h, a: x.a, got: x.got })).sort((x, y) => y.t - x.t); return send(res, 200, { list: L.slice(0, 400), orders: O.slice(0, 400), auto: mono.on ? mono.err || 'ok' : 'off', store: KV_ON ? (kvErr ? 'err' : 'ok') : 'none' }); }
+    if (b.sup) { const L = Object.entries(sups()).map(([k, x]) => ({ k, n: x.n, a: x.a || 0, t: x.t, ok: x.ok ? 1 : 0 })).sort((x, y) => y.t - x.t), O = Object.entries(ords()).filter(([, x]) => x.st > 0).map(([o, x]) => ({ o, id: x.id, n: x.n, u: x.u, t: x.t, st: x.st, h: x.h, a: x.a, got: x.got })).sort((x, y) => y.t - x.t); return send(res, 200, { list: L.slice(0, 400), orders: O.slice(0, 400), open: shopOpen() ? 1 : 0, auto: mono.on ? mono.err || 'ok' : 'off', store: KV_ON ? (kvErr ? 'err' : 'ok') : 'none' }); }
+    if (b.shop !== undefined) { db.cfg = { ...(db.cfg || {}), shop: b.shop ? 1 : 0 }; persist(); tellAll({ shop: b.shop ? 1 : 0 }); return send(res, 200, { ok: true }); }
     if (b.ordok !== undefined) { // админ нашёл платёж с этим кодом
       const x = typeof b.ordok === 'string' ? ords()[b.ordok] : null; if (!x || x.st < 0 || x.st > 1) return send(res, 404, { error: 'Этот заказ уже закрыт.' }); if (!db.users[x.k]) return send(res, 404, { error: 'Такого аккаунта нет. Проверьте логин.' });
       ordGive(b.ordok); return send(res, 200, { ok: true, name: x.n });
