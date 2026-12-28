@@ -39,7 +39,7 @@ const ordCode = () => { let c; do c = String(crypto.randomInt(10000, 100000)); w
 function ordClean() { const S = ords(), now = Date.now(); for (const o in S) if ((S[o].st === 0 && now - S[o].t > 2 * 86400000) || (S[o].st < 0 && now - S[o].t > 14 * 86400000)) delete S[o]; }
 // ---------- Автовыдача: сервер сам находит оплату в банке monobank ----------
 // Работает, если в настройках Render задан MONO_TOKEN (личный ключ с api.monobank.ua, только для чтения). Ключ видит только сервер.
-const MONO_TOKEN = (process.env.MONO_TOKEN || '').trim().replace(/^["']|["']$/g, ''), MONO_JAR = (process.env.MONO_JAR || '7RdbCoDoSZ').trim(), MONO_URL = (process.env.MONO_URL || 'https://api.monobank.ua').replace(/\/+$/, ''), MONO_GAP = Number(process.env.MONO_GAP) || 62000;
+const MONO_TOKEN = (process.env.MONO_TOKEN || '').trim().replace(/^["']|["']$/g, ''), MONO_JAR = (process.env.MONO_JAR || '9w5Y9k9pf3').trim(), MONO_URL = (process.env.MONO_URL || 'https://api.monobank.ua').replace(/\/+$/, ''), MONO_GAP = Number(process.env.MONO_GAP) || 62000;
 const mono = { on: MONO_TOKEN.length > 20, jar: '', err: '', next: 0, busy: false, at: 0 }, pays = () => (db.pays = db.pays || {}); // какие платежи уже учтены
 const heart = (k, u) => { sups()[k] = { n: db.users[k].name, a: ((sups()[k] || {}).a || 0) + u, t: Date.now(), ok: 1 }; };
 function ordGive(o, auto) { const x = ords()[o]; x.st = 2; x.t = Date.now(); if (auto) x.a = 1; if (db.users[x.k]) heart(x.k, x.u); persist(); tellAll({ role: 1, supNew: x.n, ord: 1 }); }
