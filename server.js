@@ -293,6 +293,15 @@ function cleanLvl(b) { // только числа в разумных преде
   if (cnt[0] !== 1 || cnt[1] !== 1 || (cnt[26] || 0) > 1) return null; return { n: String(b.n == null ? '' : b.n).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24) || 'Уровень', w: int(b.w, 0, 29), m: int(b.m, 0, 4), it };
 }
 
+// ---------- Мировой босс ----------
+const WB_HP = Number(process.env.WB_HP) || 200000, WB_LEN = 600000, wbs = new Map(), wbHits = new Map();
+const wbLimited = (ip) => { const m = Math.floor(Date.now() / 10000), h = wbHits.get(ip); if (wbHits.size > 5000) wbHits.clear(); if (!h || h.m !== m) { wbHits.set(ip, { m, n: 1 }); return false; } return ++h.n > 150; };
+function wbNow() { // какой босс сейчас: часовой или тот, что пришёл с «Космо» от админа
+  const now = Date.now(), h = Math.floor(now / 3600000), c = cosNow(), a = abNow(), L = []; if (now - h * 3600000 < WB_LEN) L.push(['h' + h, h * 3600000 + WB_LEN]); if (c.left > 0) L.push(['c' + c.id, now + c.left]); if (a.left > 0 && (a.ev || []).includes('cosmo')) L.push(['a' + a.id, now + a.left]);
+  for (const [id, end] of L) { const e = wbs.get(id); if (!e) wbs.set(id, { id, end, hp: WB_HP, dead: false, p: new Map(), t: now }); else if (id[0] !== 'h') e.end = end; }
+  while (wbs.size > 12) wbs.delete(wbs.keys().next().value); const E = L.map(x => wbs.get(x[0])).filter(Boolean); return E.filter(e => !e.dead && e.p.size).sort((x, y) => x.t - y.t)[0] || E.find(e => !e.dead) || E[E.length - 1] || null;
+}
+
 // ---------- API ----------
 async function handleApi(req, res, pathname) {
   if (req.method === 'OPTIONS') return send(res, 204, {});
@@ -431,7 +440,7 @@ async function handleApi(req, res, pathname) {
       const gt = crypto.randomBytes(24).toString('hex'); guests()[sha(gt)] = { ...m, n: str(b.name, 16).replace(/[<>]/g, '') || 'Игрок' }; persist(); sse(c.res, 'mod', { gt }); return send(res, 200, { ok: true });
     }
     const setAb = (id, ms, luck, ev) => { const l = Math.max(0, Math.min(90000000, ms || 0)); control.ab = { id: str(id, 12), until: Date.now() + l, luck: Math.max(1, Math.min(1000, Number(luck) || 1)), ev: EVENTS.filter(e => Array.isArray(ev) && ev.includes(e)) }; out.ab = abNow(); };
-    const out = {}, uid = str(b.adm, 12), TYPES = boss ? ['gift', 'heal', 'jump', 'party', 'relic', 'unrelic', 'win', 'case', 'pet', 'unpet', 'hunt', 'luck', 'tp'] : ['gift', 'heal', 'jump', 'party'];
+    const out = {}, uid = str(b.adm, 12), TYPES = boss ? ['gift', 'heal', 'jump', 'party', 'case', 'pet', 'unpet', 'hunt', 'luck', 'tp'] : ['gift', 'heal', 'jump', 'party'];
     if (b.cmd && typeof b.cmd === 'object' && TYPES.includes(b.cmd.type) && !(b.cmd.type === 'tp' && b.cmd.to === 'all')) {
       const c = out.cmd = { type: b.cmd.type, to: str(b.cmd.to, 12), n: Math.max(0, Math.min(boss ? 5000 : 50, Number(b.cmd.n) || 0)), id: str(b.cmd.id, 12), t: Date.now() };
       if (boss) { if (b.cmd.r) c.r = str(b.cmd.r, 8); if (c.type === 'tp' && Array.isArray(b.cmd.pos)) c.pos = b.cmd.pos.slice(0, 3).map(v => fnum(v)); if (b.cmd.no) c.no = int(b.cmd.no, 1, 999); if (b.cmd.nm) c.nm = str(b.cmd.nm, 16); } else c.m = 1;
@@ -449,6 +458,17 @@ async function handleApi(req, res, pathname) {
       modUid.set(who, uid); control.stars = [...new Set(modUid.values())]; out.stars = control.stars; }
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
     return send(res, 200, { ok: true, ab: out.ab, cos: out.cos });
+  }
+
+  if (pathname === '/api/wb') { // Мировой босс: здоровье одно на всех, живёт в памяти, пока идёт «Космо»
+    if (req.method !== 'POST') return send(res, 405, { error: 'Метод не поддерживается.' }); if (wbLimited(ip)) return send(res, 429, { error: 'Слишком часто.' });
+    const b = await readJson(req), uid = String(b.uid || '').replace(/[^a-z0-9]/gi, '').slice(0, 12), id = String(b.id || ''), now = Date.now(), cur = wbNow(), e = (id && wbs.get(id)) || cur; if (!e) return send(res, 200, { ev: null });
+    const d = Math.max(0, Math.min(1e6, Math.floor(Number(b.d) || 0))); if (uid && d && !e.dead && now < e.end + 2500) {
+      let p = e.p.get(uid); if (!p && e.p.size < 400) { p = { n: '', d: 0, t: now - 2500 }; e.p.set(uid, p); }
+      if (p) { const x = Math.min(d, e.hp, Math.ceil(Math.min(15000, now - p.t + 300) * 15)); p.t = now; p.n = String(b.n || 'Игрок').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 16) || 'Игрок'; p.d += x; e.hp -= x; if (e.hp <= 0) { e.hp = 0; e.dead = true; } }
+    }
+    const L = [...e.p.entries()].sort((x, y) => y[1].d - x[1].d), k = uid ? L.findIndex(x => x[0] === uid) : -1;
+    return send(res, 200, { ev: { id: e.id, left: Math.max(0, e.end - now), hp: e.hp, max: WB_HP, n: L.length, dead: e.dead, over: e.dead || now > e.end, me: k < 0 ? [0, 0] : [L[k][1].d, k + 1], top: L.slice(0, 5).map(x => [x[1].n, x[1].d]) } });
   }
 
   if (pathname === '/api/lvl') { // уровни игроков: хранятся по коду, открыть может любой, менять — только автор, удалять — автор и главный админ
