@@ -85,7 +85,7 @@ let saveTimer = null;
 const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''), KV_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim().replace(/^["']|["']$/g, '');
 const KV_ON = /^https?:\/\//.test(KV_URL) && !!KV_TOKEN;
 let kvReady = !KV_ON, kvTimer = null, kvBusy = null, kvErr = '';
-const kvSent = { users: new Map(), sessions: new Map(), gmods: new Map(), sup: new Map(), orders: new Map(), pays: new Map(), cfg: new Map() };
+const kvSent = { users: new Map(), sessions: new Map(), gmods: new Map(), sup: new Map(), orders: new Map(), pays: new Map(), cfg: new Map(), lvls: new Map() };
 async function kv(...cmd) {
   const r = await fetch(KV_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + KV_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd), signal: AbortSignal.timeout(10000) });
   const j = await r.json().catch(() => ({})); if (!r.ok || j.error) throw new Error(j.error || 'HTTP ' + r.status); return j.result;
@@ -284,6 +284,15 @@ function handleRoom(req, res, pathname) {
   return send(res, 405, { error: 'Метод не поддерживается.' });
 }
 
+// ---------- Уровни из редактора ----------
+const LVL_ABC = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ', LVL_CODE = /^[A-Z2-9]{8}$/, lvls = () => (db.lvls = db.lvls || {}), lvlHits = new Map(); // код без похожих знаков 0/O, 1/I
+function lvlLimited(who, max) { const now = Date.now(), a = (lvlHits.get(who) || []).filter(t => now - t < 60000); a.push(now); lvlHits.set(who, a); if (lvlHits.size > 5000) lvlHits.clear(); return a.length > max; }
+function cleanLvl(b) { // только числа в разумных пределах
+  if (!Array.isArray(b.it) || b.it.length < 2 || b.it.length > 160) return null; const cnt = {}, it = [], half = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v * 2) / 2));
+  for (const a of b.it) { if (!Array.isArray(a) || (a.length !== 9 && a.length !== 12) || !a.every(v => typeof v === 'number' && isFinite(v))) return null; const k = a[0]; if (!Number.isInteger(k) || k < 0 || k > 32) return null; cnt[k] = (cnt[k] || 0) + 1; it.push([k, half(a[1], -90, 90), half(a[2], -6, 40), half(a[3], -90, 90), int(a[4], 0, 3), half(a[5], 0, 24), half(a[6], 0, 34), half(a[7], 0, 24), int(a[8], 0, 5), ...(a.length === 12 ? [half(a[9], -90, 90), half(a[10], -6, 40), half(a[11], -90, 90)] : [])]); }
+  if (cnt[0] !== 1 || cnt[1] !== 1 || (cnt[26] || 0) > 1) return null; return { n: String(b.n == null ? '' : b.n).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24) || 'Уровень', w: int(b.w, 0, 29), m: int(b.m, 0, 4), it };
+}
+
 // ---------- API ----------
 async function handleApi(req, res, pathname) {
   if (req.method === 'OPTIONS') return send(res, 204, {});
@@ -421,7 +430,7 @@ async function handleApi(req, res, pathname) {
       const id = str(b.uid, 12); for (const [w, u] of modUid) if (u === id && w.startsWith('g:')) delete guests()[w.slice(2)];
       const gt = crypto.randomBytes(24).toString('hex'); guests()[sha(gt)] = { ...m, n: str(b.name, 16).replace(/[<>]/g, '') || 'Игрок' }; persist(); sse(c.res, 'mod', { gt }); return send(res, 200, { ok: true });
     }
-    const setAb = (id, ms, luck, ev) => { const l = Math.max(0, Math.min(3600000, ms || 0)); control.ab = { id: str(id, 12), until: Date.now() + l, luck: Math.max(1, Math.min(1000, Number(luck) || 1)), ev: EVENTS.filter(e => Array.isArray(ev) && ev.includes(e)) }; out.ab = abNow(); };
+    const setAb = (id, ms, luck, ev) => { const l = Math.max(0, Math.min(90000000, ms || 0)); control.ab = { id: str(id, 12), until: Date.now() + l, luck: Math.max(1, Math.min(1000, Number(luck) || 1)), ev: EVENTS.filter(e => Array.isArray(ev) && ev.includes(e)) }; out.ab = abNow(); };
     const out = {}, uid = str(b.adm, 12), TYPES = boss ? ['gift', 'heal', 'jump', 'party', 'relic', 'unrelic', 'win', 'case', 'pet', 'unpet', 'hunt', 'luck', 'tp'] : ['gift', 'heal', 'jump', 'party'];
     if (b.cmd && typeof b.cmd === 'object' && TYPES.includes(b.cmd.type) && !(b.cmd.type === 'tp' && b.cmd.to === 'all')) {
       const c = out.cmd = { type: b.cmd.type, to: str(b.cmd.to, 12), n: Math.max(0, Math.min(boss ? 5000 : 50, Number(b.cmd.n) || 0)), id: str(b.cmd.id, 12), t: Date.now() };
@@ -440,6 +449,20 @@ async function handleApi(req, res, pathname) {
       modUid.set(who, uid); control.stars = [...new Set(modUid.values())]; out.stars = control.stars; }
     for (const room of rooms.values()) broadcast(room, null, 'admin', out);
     return send(res, 200, { ok: true, ab: out.ab, cos: out.cos });
+  }
+
+  if (pathname === '/api/lvl') { // уровни игроков: хранятся по коду, открыть может любой, менять — только автор, удалять — автор и главный админ
+    const S = lvls(), key = authUser(req);
+    if (req.method === 'GET') {
+      const url = new URL(req.url, 'http://x'); if (url.searchParams.get('mine')) { if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' }); return send(res, 200, { list: Object.entries(S).filter(([, x]) => x.k === key).map(([c, x]) => ({ c, n: x.n, w: x.w, m: x.m, it: x.it, t: x.t })) }); }
+      if (lvlLimited(ip, 40)) return send(res, 429, { error: 'Слишком много попыток. Подождите минуту.' }); const c = String(url.searchParams.get('c') || ''), x = LVL_CODE.test(c) && Object.prototype.hasOwnProperty.call(S, c) ? S[c] : null; if (!x) return send(res, 404, { error: 'Уровня с таким кодом нет. Проверь буквы и цифры.' });
+      return send(res, 200, { c, n: x.n, by: db.users[x.k] ? db.users[x.k].name : '', w: x.w, m: x.m, it: x.it, mine: key === x.k });
+    }
+    if (req.method !== 'POST') return send(res, 405, { error: 'Метод не поддерживается.' }); if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' }); const b = await readJson(req);
+    if (b.del !== undefined) { const c = String(b.del), x = LVL_CODE.test(c) && Object.prototype.hasOwnProperty.call(S, c) ? S[c] : null; if (!x) return send(res, 404, { error: 'Такого уровня уже нет.' }); if (x.k !== key && !isAdmin(key)) return send(res, 403, { error: 'Это не твой уровень.' }); delete S[c]; persist(); return send(res, 200, { ok: true }); }
+    if (lvlLimited('u' + key, 12)) return send(res, 429, { error: 'Слишком часто. Подождите минуту.' }); const L = cleanLvl(b); if (!L) return send(res, 400, { error: 'В уровне ошибка. Нужны старт и финиш.' });
+    let c = String(b.c || ''); if (!LVL_CODE.test(c) || !Object.prototype.hasOwnProperty.call(S, c) || S[c].k !== key) { if (Object.values(S).filter(x => x.k === key).length >= 20) return send(res, 429, { error: 'Можно выложить 20 уровней. Удали старый.' }); if (Object.keys(S).length >= 1500) return send(res, 429, { error: 'На сайте уже очень много уровней.' }); do c = Array.from({ length: 8 }, () => LVL_ABC[crypto.randomInt(LVL_ABC.length)]).join(''); while (S[c]); }
+    S[c] = { ...L, k: key, t: Date.now() }; persist(); return send(res, 200, { c });
   }
 
   if (pathname === '/api/score' && req.method === 'POST') {
