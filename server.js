@@ -293,6 +293,13 @@ function cleanLvl(b) { // только числа в разумных преде
   if (cnt[0] !== 1 || cnt[1] !== 1 || (cnt[26] || 0) > 1) return null; return { n: String(b.n == null ? '' : b.n).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24) || 'Уровень', w: int(b.w, 0, 29), m: int(b.m, 0, 4), it };
 }
 
+const lvlInfo = (x, key) => ({ li: (x.l || []).length, me: key && (x.l || []).includes(key) ? 1 : 0, pl: x.p || 0, best: x.r && x.r[0] && db.users[x.r[0][0]] ? [db.users[x.r[0][0]].name, x.r[0][1]] : null }), lvlTop = (x) => (x.r || []).filter(q => db.users[q[0]]).slice(0, 5).map(q => [db.users[q[0]].name, q[1]]), seenPl = new Set();
+function lvlPlay(c, x, ip) { const k = c + ip + Math.floor(Date.now() / 3600000); if (seenPl.size > 20000) seenPl.clear(); if (!seenPl.has(k)) { seenPl.add(k); x.p = (x.p || 0) + 1; persist(); } return x.p; }
+const BAD_W = /(?<![а-яёa-z])(ху[йиеяё]|пизд|бля(?![а-яё])|бля[дт]|[её]б[аулн]|суч?к[аи](?![а-яё])|муда[кч]|гандон|пид[оа]р|шлюх|залуп|fuck|shit|bitch|porn|гитлер|hitler)/i, badName = (n) => { const s = String(n).toLowerCase(); return BAD_W.test(s) || BAD_W.test(s.replace(/[\s_.*-]+/g, '')) || /https?:|www\.|t\.me|@|\.(com|ru|ua|net|org)(?![a-z])/.test(s) || /\d{9,}/.test(s.replace(/[\s()+-]/g, '')); }; // мат, ссылки и телефоны
+
+// ---------- Обмен питомцами ----------
+const trades = new Map(), trHits = new Map(), trLimited = (k) => { const m = Math.floor(Date.now() / 60000), h = trHits.get(k); if (trHits.size > 3000) trHits.clear(); if (!h || h.m !== m) { trHits.set(k, { m, n: 1 }); return false; } return ++h.n > 220; };
+
 // ---------- Мировой босс ----------
 const WB_HP = Number(process.env.WB_HP) || 200000, WB_LEN = 600000, wbs = new Map(), wbHits = new Map();
 const wbLimited = (ip) => { const m = Math.floor(Date.now() / 10000), h = wbHits.get(ip); if (wbHits.size > 5000) wbHits.clear(); if (!h || h.m !== m) { wbHits.set(ip, { m, n: 1 }); return false; } return ++h.n > 150; };
@@ -471,18 +478,57 @@ async function handleApi(req, res, pathname) {
     return send(res, 200, { ev: { id: e.id, left: Math.max(0, e.end - now), hp: e.hp, max: WB_HP, n: L.length, dead: e.dead, over: e.dead || now > e.end, me: k < 0 ? [0, 0] : [L[k][1].d, k + 1], top: L.slice(0, 5).map(x => [x[1].n, x[1].d]) } });
   }
 
+  if (pathname === '/api/trade') { // обмен питомцами: оба согласны с одной и той же версией сделки, итог записан в аккаунты обоих
+    if (req.method !== 'POST') return send(res, 405, { error: 'Метод не поддерживается.' }); const key = authUser(req); if (!key) return send(res, 401, { error: 'Чтобы меняться, войди в аккаунт.' }); if (trLimited(key)) return send(res, 429, { error: 'Слишком часто. Подождите минуту.' });
+    const b = await readJson(req), u = db.users[key], now = Date.now(), pets = (v, n) => [...new Set((Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && /^[a-z]{2,8}$/.test(x)))].slice(0, n), saved = () => (u.data && Array.isArray(u.data.pets) ? u.data.pets : null);
+    for (const [id, t] of trades) if (now - t.t > 600000 || (t.st === 'wait' && now - t.t > 45000)) trades.delete(id);
+    const view = (t) => { const me = t.a.k === key ? t.a : t.b, he = t.a.k === key ? t.b : t.a, s = (q) => (q ? { n: q.n, of: q.of, ok: q.ok } : { n: '', of: [], ok: false }); return { id: t.id, st: t.st, ver: t.ver, lock: Math.max(0, t.lock - now), me: s(me), he: { ...s(he), have: he ? he.have : [] }, tr: t.st === 'done' ? u.tr || [] : undefined }; };
+    const leave = () => { for (const t of trades.values()) if ((t.st === 'wait' || t.st === 'open') && (t.a.k === key || (t.b && t.b.k === key))) { t.st = 'end'; t.t = now; } };
+    if (b.a === 'late') return send(res, 200, { tr: u.tr || [] });
+    if (b.a === 'ack') { const ids = Array.isArray(b.ids) ? b.ids : []; if (u.tr) { u.tr = u.tr.filter(x => !ids.includes(x.id)); if (!u.tr.length) delete u.tr; persist(); } return send(res, 200, { ok: true }); }
+    if (b.a === 'new' || b.a === 'join') {
+      if (u.tr && u.tr.length) return send(res, 409, { error: 'Прошлый обмен ещё сохраняется. Попробуй через минуту.', tr: u.tr }); const have = pets(b.have, 80).filter(x => !saved() || saved().includes(x)); if (!have.length) return send(res, 400, { error: 'У тебя пока нет питомцев для обмена.' }); const side = { k: key, n: u.name, have, of: [], ok: false };
+      if (b.a === 'new') { leave(); if (trades.size > 500) return send(res, 429, { error: 'Сейчас слишком много обменов. Попробуй позже.' }); const id = crypto.randomBytes(6).toString('hex'), t = { id, a: side, b: null, st: 'wait', ver: 0, lock: 0, t: now }; trades.set(id, t); return send(res, 200, view(t)); }
+      const t = trades.get(String(b.id || '')); if (!t || t.st !== 'wait') return send(res, 404, { error: 'Предложение уже не действует.' }); if (t.a.k === key) return send(res, 400, { error: 'Нельзя меняться с самим собой.' }); leave(); t.b = side; t.st = 'open'; t.t = now; return send(res, 200, view(t));
+    }
+    const t = trades.get(String(b.id || '')); if (b.a === 'no') { if (t && t.st === 'wait') { t.st = 'end'; t.t = now; } else if (t && t.st === 'open' && (t.a.k === key || t.b.k === key)) { t.st = 'end'; t.t = now; } return send(res, 200, { ok: true }); }
+    if (!t || (t.a.k !== key && !(t.b && t.b.k === key))) return send(res, 404, { error: 'Обмен уже закончился.' }); if (b.a === 'get') { if (t.st === 'wait' || t.st === 'open') { const me = t.a.k === key ? t.a : t.b, he = t.a.k === key ? t.b : t.a; me.s = now; if (t.st === 'open' && he && now - (he.s || t.t) > 25000) { t.st = 'end'; t.t = now; } } return send(res, 200, view(t)); }
+    if (t.st !== 'open') return send(res, 200, view(t)); const me = t.a.k === key ? t.a : t.b, he = t.a.k === key ? t.b : t.a; me.s = now;
+    if (b.a === 'set') { const of = pets(b.of, 4); if (of.some(x => !me.have.includes(x))) return send(res, 400, { error: 'Питомец ещё сохраняется. Попробуй через минуту.' }); if (of.some(x => he.have.includes(x))) return send(res, 400, { error: 'У другого игрока уже есть такой питомец.' }); me.of = of; me.ok = he.ok = false; t.ver++; t.lock = now + 3000; t.t = now; return send(res, 200, view(t)); }
+    if (b.a === 'ok') {
+      if (b.ver !== t.ver) return send(res, 409, { error: 'Обмен изменился. Проверь ещё раз.' }); if (!me.of.length || !he.of.length) return send(res, 400, { error: 'Каждый должен положить питомца.' }); if (now < t.lock) return send(res, 400, { error: 'Подожди пару секунд и проверь обмен.' }); me.ok = true; t.t = now;
+      if (he.ok) { const put = (s, o) => { const x = db.users[s.k]; if (x) x.tr = (x.tr || []).concat({ id: t.id, out: s.of, in: o.of }).slice(-20); }; put(t.a, t.b); put(t.b, t.a); t.st = 'done'; persist(); } return send(res, 200, view(t));
+    }
+    return send(res, 400, { error: 'Непонятный запрос.' });
+  }
+
   if (pathname === '/api/lvl') { // уровни игроков: хранятся по коду, открыть может любой, менять — только автор, удалять — автор и главный админ
     const S = lvls(), key = authUser(req);
     if (req.method === 'GET') {
-      const url = new URL(req.url, 'http://x'); if (url.searchParams.get('mine')) { if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' }); return send(res, 200, { list: Object.entries(S).filter(([, x]) => x.k === key).map(([c, x]) => ({ c, n: x.n, w: x.w, m: x.m, it: x.it, t: x.t })) }); }
+      const url = new URL(req.url, 'http://x'); if (url.searchParams.get('mine')) { if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' }); return send(res, 200, { list: Object.entries(S).filter(([, x]) => x.k === key).map(([c, x]) => ({ c, n: x.n, w: x.w, m: x.m, it: x.it, t: x.t, o: x.o ? 1 : 0, li: (x.l || []).length, pl: x.p || 0 })) }); }
+      if (url.searchParams.get('top')) { // общий список
+        if (lvlLimited('t' + ip, 60)) return send(res, 429, { error: 'Слишком часто. Подождите минуту.' }); const by = url.searchParams.get('top'), adm = key && isAdmin(key), now = Date.now(), q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 24), age = (x) => (now - x.t) / 86400000, sc = by === 'new' ? (x) => x.t : by === 'like' ? (x) => (x.l || []).length * 1e6 + (x.p || 0) : (x) => ((x.l || []).length * 5 + Math.sqrt(x.p || 0) + 2) / Math.pow(age(x) + 2, 0.7);
+        const all = Object.entries(S).filter(([, x]) => x.o && (!x.h || adm) && db.users[x.k] && (!q || x.n.toLowerCase().includes(q) || db.users[x.k].name.toLowerCase().includes(q))); return send(res, 200, { n: all.length, list: all.sort((a, b) => sc(b[1]) - sc(a[1])).slice(0, 60).map(([c, x]) => ({ c, by: db.users[x.k].name, n: x.n, w: x.w, k: x.it.length, b: x.it.some(i => i[0] === 26) ? 1 : 0, ...lvlInfo(x, key), h: x.h ? 1 : undefined })) });
+      }
       if (lvlLimited(ip, 40)) return send(res, 429, { error: 'Слишком много попыток. Подождите минуту.' }); const c = String(url.searchParams.get('c') || ''), x = LVL_CODE.test(c) && Object.prototype.hasOwnProperty.call(S, c) ? S[c] : null; if (!x) return send(res, 404, { error: 'Уровня с таким кодом нет. Проверь буквы и цифры.' });
-      return send(res, 200, { c, n: x.n, by: db.users[x.k] ? db.users[x.k].name : '', w: x.w, m: x.m, it: x.it, mine: key === x.k });
+      return send(res, 200, { c, n: x.n, by: db.users[x.k] ? db.users[x.k].name : '', w: x.w, m: x.m, it: x.it, mine: key === x.k, ...lvlInfo(x, key), top: lvlTop(x), pc: url.searchParams.get('play') ? lvlPlay(c, x, ip) : undefined });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Метод не поддерживается.' }); if (!key) return send(res, 401, { error: 'Нужно войти в аккаунт.' }); const b = await readJson(req);
     if (b.del !== undefined) { const c = String(b.del), x = LVL_CODE.test(c) && Object.prototype.hasOwnProperty.call(S, c) ? S[c] : null; if (!x) return send(res, 404, { error: 'Такого уровня уже нет.' }); if (x.k !== key && !isAdmin(key)) return send(res, 403, { error: 'Это не твой уровень.' }); delete S[c]; persist(); return send(res, 200, { ok: true }); }
+    const at = (v) => { const c = String(v || ''); return LVL_CODE.test(c) && Object.prototype.hasOwnProperty.call(S, c) ? S[c] : null; }, gone = () => send(res, 404, { error: 'Такого уровня уже нет.' });
+    if (b.like !== undefined || b.win !== undefined || b.rep !== undefined || b.vis !== undefined || b.show !== undefined) {
+      if (lvlLimited('a' + key, 40)) return send(res, 429, { error: 'Слишком часто. Подождите минуту.' });
+      if (b.like !== undefined) { const x = at(b.like); if (!x) return gone(); if (x.k === key) return send(res, 400, { error: 'Свой уровень лайкать нельзя.' }); x.l = x.l || []; const i = x.l.indexOf(key); if (i >= 0) x.l.splice(i, 1); else if (x.l.length < 5000) x.l.push(key); persist(); return send(res, 200, lvlInfo(x, key)); }
+      if (b.win !== undefined) { // рекорд: только лучшее время каждого игрока, хранятся 10 лучших
+        const x = at(b.win), t = Math.round(Number(b.t)); if (!x) return gone(); if (!(t >= 1000 && t <= 3600000)) return send(res, 400, { error: 'Странное время.' }); x.r = x.r || []; const old = x.r.find(q => q[0] === key); if (!old || t < old[1]) { x.r = x.r.filter(q => q[0] !== key).concat([[key, t]]).sort((a, c) => a[1] - c[1]).slice(0, 10); persist(); } const i = x.r.findIndex(q => q[0] === key); return send(res, 200, { place: i + 1, best: i >= 0 ? x.r[i][1] : 0, now: !old || t < old[1], top: lvlTop(x), ...lvlInfo(x, key) }); }
+      if (b.rep !== undefined) { const x = at(b.rep); if (!x) return gone(); if (x.k !== key) { x.rp = x.rp || []; if (!x.rp.includes(key)) x.rp.push(key); if (x.rp.length >= 3 && x.h !== 0) x.h = 1; persist(); } return send(res, 200, { ok: true }); }
+      if (b.show !== undefined) { const x = at(b.show); if (!x) return gone(); if (!isAdmin(key)) return send(res, 403, { error: 'Только для главного админа.' }); x.h = 0; x.rp = []; persist(); return send(res, 200, { ok: true }); }
+      const x = at(b.vis); if (!x) return gone(); if (x.k !== key) return send(res, 403, { error: 'Это не твой уровень.' }); if (b.on && badName(x.n)) return send(res, 400, { error: 'Поменяй название уровня: такое в общий список нельзя.' }); x.o = b.on ? 1 : 0; persist(); return send(res, 200, { o: x.o });
+    }
     if (lvlLimited('u' + key, 12)) return send(res, 429, { error: 'Слишком часто. Подождите минуту.' }); const L = cleanLvl(b); if (!L) return send(res, 400, { error: 'В уровне ошибка. Нужны старт и финиш.' });
     let c = String(b.c || ''); if (!LVL_CODE.test(c) || !Object.prototype.hasOwnProperty.call(S, c) || S[c].k !== key) { if (Object.values(S).filter(x => x.k === key).length >= 20) return send(res, 429, { error: 'Можно выложить 20 уровней. Удали старый.' }); if (Object.keys(S).length >= 1500) return send(res, 429, { error: 'На сайте уже очень много уровней.' }); do c = Array.from({ length: 8 }, () => LVL_ABC[crypto.randomInt(LVL_ABC.length)]).join(''); while (S[c]); }
-    S[c] = { ...L, k: key, t: Date.now() }; persist(); return send(res, 200, { c });
+    if (b.o && badName(L.n)) return send(res, 400, { error: 'Поменяй название уровня: такое в общий список нельзя.' }); const z = S[c], same = z && JSON.stringify([z.w, z.m, z.it]) === JSON.stringify([L.w, L.m, L.it]); // лайки остаются, а рекорды сбрасываются, если уровень изменился
+    S[c] = { ...L, k: key, t: z ? z.t : Date.now(), o: b.o === undefined ? (z && z.o) || 0 : b.o ? 1 : 0, l: (z && z.l) || [], p: (z && z.p) || 0, r: same ? z.r || [] : [], rp: (z && z.rp) || [], h: z ? z.h : undefined }; persist(); return send(res, 200, { c, o: S[c].o });
   }
 
   if (pathname === '/api/score' && req.method === 'POST') {
